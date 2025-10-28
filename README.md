@@ -17,7 +17,10 @@ A production-ready web application for tracking MGNREGA (Mahatma Gandhi National
 - ♿ **Accessible** - WCAG AA compliant with high contrast colors
 
 ## 🏗️ Architecture
+This repository contains a modular web application with separate frontend, backend, ingest worker, and infrastructure components. For a full description, diagrams, deployment targets, component contracts, and operational notes see `ARCHITECTURE.md`.
 
+<!-- Link to detailed architecture doc -->
+[Detailed architecture →](./ARCHITECTURE.md)
 ```
 ┌─────────────┐         ┌─────────────┐         ┌─────────────┐
 │  Frontend   │◄────────┤   Nginx     │◄────────┤    Users    │
