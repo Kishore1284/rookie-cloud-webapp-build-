@@ -1,0 +1,329 @@
+"""
+Districts API Router
+"""
+
+from typing import Optional, List, Dict, Any
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import select, func, desc, text
+from sqlalchemy.ext.asyncio import AsyncSession
+from functools import lru_cache
+import structlog
+
+from ..database_service import DatabaseService
+from ..config import Settings, get_settings
+from ..models import District, MGNREGASnapshot
+from ..schemas import (
+    DistrictList,
+    DistrictListItem,
+    StatesResponse,
+    StateInfo,
+    Snapshot,
+    SnapshotBase,
+    DashboardSnapshot,
+    TrendData,
+    TrendResponse,
+    Comparison
+)
+from ..cache import get_cache, set_cache, delete_cache, clear_cache_pattern
+
+# Configure logger
+logger = structlog.get_logger(__name__)
+
+# Initialize router with prefix and tags
+router = APIRouter(prefix="/districts", tags=["districts"])
+
+# Database service singleton
+_db_service = None
+
+def get_db(settings: Settings = Depends(get_settings)) -> DatabaseService:
+    """Get database service instance"""
+    global _db_service
+    
+    if _db_service is None:
+        _db_service = DatabaseService()
+    
+    return _db_service
+
+def _calculate_change(current: float, previous: float) -> Optional[float]:
+    """Calculate percentage change between two values
+    
+    Returns:
+        Optional[float]: Percentage change rounded to 2 decimals, or None if previous is 0
+    """
+    if previous == 0:
+        return None
+    
+    change = ((current - previous) / previous) * 100
+    return round(change, 2)
+
+@router.get("/states", response_model=StatesResponse)
+async def get_states(db: DatabaseService = Depends(get_db)) -> StatesResponse:
+    """Get list of states with district counts"""
+    
+    cache_key = "states_list"
+    cached = get_cache(cache_key)
+    
+    if cached:
+        return StatesResponse(**cached)
+        
+    try:
+        async with db.session() as session:
+            # Query to get states and their district counts
+            query = (
+                select(District.state, func.count(District.code).label("count"))
+                .group_by(District.state)
+                .order_by(District.state)
+            )
+            
+            result = await session.execute(query)
+            states_data = [
+                StateInfo(name=state, district_count=count)
+                for state, count in result.fetchall()
+            ]
+            
+            response = StatesResponse(states=states_data)
+            set_cache(cache_key, response.dict(), ttl=3600)  # 1 hour
+            return response
+            
+    except Exception as e:
+        logger.error("get_states_error", error=str(e))
+        raise HTTPException(status_code=500, detail="Failed to fetch states")
+
+@router.get("/list", response_model=DistrictList)
+async def get_districts(
+    state: Optional[str] = None,
+    search: Optional[str] = None,
+    db: DatabaseService = Depends(get_db)
+) -> DistrictList:
+    """Get list of districts with optional filtering"""
+    
+    cache_key = f"districts_list_{state or 'all'}_{search or 'none'}"
+    cached = get_cache(cache_key)
+    
+    if cached:
+        return DistrictList(**cached)
+        
+    try:
+        async with db.session() as session:
+            # Build query
+            query = select(District).order_by(District.state, District.name)
+            
+            if state:
+                query = query.where(District.state == state)
+            if search:
+                query = query.where(District.name.ilike(f"%{search}%"))
+                
+            result = await session.execute(query)
+            districts = result.scalars().all()
+            
+            response = DistrictList(districts=[
+                DistrictListItem(
+                    code=d.code,
+                    name=d.name,
+                    state=d.state
+                )
+                for d in districts
+            ])
+            
+            set_cache(cache_key, response.dict(), ttl=3600)  # 1 hour
+            return response
+            
+    except Exception as e:
+        logger.error("get_districts_error", error=str(e))
+        raise HTTPException(status_code=500, detail="Failed to fetch districts")
+
+@router.get("/dashboard/{district_code}", response_model=DashboardSnapshot)
+async def get_district_snapshot(
+    district_code: str,
+    db: DatabaseService = Depends(get_db)
+) -> DashboardSnapshot:
+    """Get latest snapshot for a district dashboard"""
+    
+    cache_key = f"district_snapshot_{district_code}"
+    cached = get_cache(cache_key)
+    
+    if cached:
+        return DashboardSnapshot(**cached)
+        
+    try:
+        async with db.session() as session:
+            # Get district details
+            district = await session.scalar(
+                select(District)
+                .where(District.code == district_code)
+            )
+            
+            if not district:
+                raise HTTPException(status_code=404, detail="District not found")
+                
+            # Get latest snapshot
+            latest_snapshot = await session.scalar(
+                select(MGNREGASnapshot)
+                .where(MGNREGASnapshot.district_code == district_code)
+                .order_by(desc(MGNREGASnapshot.date))
+                .limit(1)
+            )
+            
+            if not latest_snapshot:
+                raise HTTPException(status_code=404, detail="No data available for district")
+                
+            # Get previous snapshot for comparison
+            prev_snapshot = await session.scalar(
+                select(MGNREGASnapshot)
+                .where(
+                    MGNREGASnapshot.district_code == district_code,
+                    MGNREGASnapshot.date < latest_snapshot.date
+                )
+                .order_by(desc(MGNREGASnapshot.date))
+                .limit(1)
+            )
+            
+            # Calculate changes
+            response = DashboardSnapshot(
+                district_code=district.code,
+                district_name=district.name,
+                state=district.state,
+                date=latest_snapshot.date,
+                metrics=latest_snapshot.metrics,
+                changes={
+                    key: _calculate_change(
+                        latest_snapshot.metrics[key],
+                        prev_snapshot.metrics[key] if prev_snapshot else 0
+                    )
+                    for key in latest_snapshot.metrics
+                } if prev_snapshot else None
+            )
+            
+            set_cache(cache_key, response.dict(), ttl=3600)  # 1 hour
+            return response
+            
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("get_district_snapshot_error", error=str(e))
+        raise HTTPException(status_code=500, detail="Failed to fetch district snapshot")
+
+@router.get("/trend/{district_code}", response_model=TrendResponse)
+async def get_district_trend(
+    district_code: str,
+    metric: str = Query(..., description="Metric to get trend for"),
+    days: int = Query(30, description="Number of days of data to return"),
+    db: DatabaseService = Depends(get_db)
+) -> TrendResponse:
+    """Get trend data for a district metric"""
+    
+    cache_key = f"district_trend_{district_code}_{metric}_{days}"
+    cached = get_cache(cache_key)
+    
+    if cached:
+        return TrendResponse(**cached)
+        
+    try:
+        async with db.session() as session:
+            # Verify district exists
+            district = await session.scalar(
+                select(District)
+                .where(District.code == district_code)
+            )
+            
+            if not district:
+                raise HTTPException(status_code=404, detail="District not found")
+                
+            # Get snapshots for trend
+            snapshots = await session.execute(
+                select(MGNREGASnapshot)
+                .where(MGNREGASnapshot.district_code == district_code)
+                .order_by(desc(MGNREGASnapshot.date))
+                .limit(days)
+            )
+            
+            trend_data = []
+            for snapshot in snapshots.scalars():
+                if metric not in snapshot.metrics:
+                    continue
+                    
+                trend_data.append(TrendData(
+                    date=snapshot.date,
+                    value=snapshot.metrics[metric]
+                ))
+                
+            response = TrendResponse(
+                district_code=district.code,
+                district_name=district.name,
+                state=district.state,
+                metric=metric,
+                trend=sorted(trend_data, key=lambda x: x.date)
+            )
+            
+            set_cache(cache_key, response.dict(), ttl=3600)  # 1 hour
+            return response
+            
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("get_district_trend_error", error=str(e))
+        raise HTTPException(status_code=500, detail="Failed to fetch district trend")
+
+@router.get("/comparison", response_model=Comparison)
+async def compare_districts(
+    codes: List[str] = Query(..., min_items=2, max_items=5),
+    db: DatabaseService = Depends(get_db)
+) -> Comparison:
+    """Compare metrics between multiple districts"""
+    
+    cache_key = f"districts_comparison_{'_'.join(sorted(codes))}"
+    cached = get_cache(cache_key)
+    
+    if cached:
+        return Comparison(**cached)
+        
+    try:
+        async with db.session() as session:
+            # Get districts
+            districts = await session.execute(
+                select(District)
+                .where(District.code.in_(codes))
+            )
+            districts = districts.scalars().all()
+            
+            if not districts or len(districts) != len(codes):
+                raise HTTPException(status_code=404, detail="One or more districts not found")
+                
+            # Get latest snapshots for each district
+            latest_snapshots = await session.execute(
+                select(MGNREGASnapshot)
+                .where(MGNREGASnapshot.district_code.in_(codes))
+                .order_by(
+                    MGNREGASnapshot.district_code,
+                    desc(MGNREGASnapshot.date)
+                )
+            )
+            
+            # Group snapshots by district
+            district_snapshots = {}
+            for snapshot in latest_snapshots.scalars():
+                if snapshot.district_code not in district_snapshots:
+                    district_snapshots[snapshot.district_code] = snapshot
+                    
+            response = Comparison(
+                districts=[
+                    Snapshot(
+                        district_code=d.code,
+                        district_name=d.name,
+                        state=d.state,
+                        date=district_snapshots[d.code].date,
+                        metrics=district_snapshots[d.code].metrics
+                    )
+                    for d in districts
+                    if d.code in district_snapshots
+                ]
+            )
+            
+            set_cache(cache_key, response.dict(), ttl=3600)  # 1 hour
+            return response
+            
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("compare_districts_error", error=str(e))
+        raise HTTPException(status_code=500, detail="Failed to compare districts")
